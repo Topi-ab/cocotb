@@ -360,8 +360,13 @@ GpiObjHdl *VpiImpl::create_gpi_obj_from_handle(vpiHandle new_hdl,
         case vpiGenScope:
         case vpiGenScopeArray: {
             std::string hdl_name = vpi_get_str(vpiName, new_hdl);
-
+#ifdef GHDL
+            // A VHDL basic identifier in another case is the same region; a
+            // borrowed handle is the parent's, held by a pseudo-region.
+            if (!owns_handle || !vhdl_names_equal(hdl_name, resolved_name)) {
+#else
             if (hdl_name != resolved_name) {
+#endif
                 LOG_DEBUG("Found pseudo-region %s (hdl_name=%s but name=%s)",
                           fq_name.c_str(), hdl_name.c_str(),
                           resolved_name.c_str());
@@ -424,11 +429,41 @@ GpiObjHdl *VpiImpl::get_child_from_handle(void *raw_hdl, GpiObjHdl *parent) {
     return new_obj;
 }
 
+#ifdef GHDL
+/* Whether *path* contains an extended identifier with an upper case letter. */
+static bool extended_upper(const std::string &path) {
+    bool extended = false;
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (path[i] == '\\') {
+            if (extended && i + 1 < path.size() && path[i + 1] == '\\') {
+                ++i;  // a backslash in the identifier
+            } else {
+                extended = !extended;
+            }
+        } else if (extended && path[i] >= 'A' && path[i] <= 'Z') {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
 GpiObjHdl *VpiImpl::get_child_by_name(const std::string &name,
                                       GpiObjHdl *parent) {
     const vpiHandle parent_hdl = parent->get_handle<vpiHandle>();
     std::string fq_name =
         parent->get_fullname() + get_type_delimiter(parent) + name;
+
+#ifdef GHDL
+    /* GHDL looks a name up in lower case, also the extended identifiers in the
+     * path. Below an extended identifier with an upper case letter, it can
+     * only find the objects below its lower case twin. */
+    if (extended_upper(parent->get_fullname())) {
+        LOG_DEBUG("Not looking up %s below %s on GHDL", name.c_str(),
+                  parent->get_fullname().c_str());
+        return NULL;
+    }
+#endif
 
     vpiHandle new_hdl =
         vpi_handle_by_name(const_cast<char *>(fq_name.c_str()), NULL);
@@ -492,7 +527,13 @@ GpiObjHdl *VpiImpl::get_child_by_name(const std::string &name,
      * Verilator exposes only as individual elements: bus[n] is found, but
      * bus itself is not.
      */
-    if (new_hdl == NULL) {
+#ifdef GHDL
+    // A VHDL generate iteration, not the generate itself
+    bool indexed = !name.empty() && name.back() == ')';
+#else
+    bool indexed = false;
+#endif
+    if (new_hdl == NULL && !indexed) {
         LOG_DEBUG(
             "Unable to find '%s' through vpi_handle_by_name, looking for "
             "matching generate scope array using fallback",
@@ -503,8 +544,17 @@ GpiObjHdl *VpiImpl::get_child_by_name(const std::string &name,
             for (auto rgn = vpi_scan(iter); rgn != NULL; rgn = vpi_scan(iter)) {
                 auto rgn_type = vpi_get(vpiType, rgn);
                 bool found = false;
-                if (rgn_type == vpiGenScope || rgn_type == vpiModule ||
-                    rgn_type == vpiInterface || rgn_type == vpiRefObj) {
+#ifdef GHDL
+                // A VHDL block is a vpiModule: only a vpiGenScope is taken
+                // for a generate. GHDL 6.0 reports generate iterations as
+                // vpiModule too, and finds a generate by its label above.
+                bool candidate = rgn_type == vpiGenScope;
+#else
+                bool candidate =
+                    rgn_type == vpiGenScope || rgn_type == vpiModule ||
+                    rgn_type == vpiInterface || rgn_type == vpiRefObj;
+#endif
+                if (candidate) {
                     std::string rgn_name = vpi_get_str(vpiName, rgn);
                     found = VpiImpl::compare_generate_labels(rgn_name, name);
                 }
@@ -543,6 +593,26 @@ GpiObjHdl *VpiImpl::get_child_by_name(const std::string &name,
         new_hdl = parent_hdl;
         owns_handle = false;
     }
+
+#ifdef GHDL
+    /* GHDL finds a generate by its label as its first iteration, label(i)
+     * (a vpiModule), which create_gpi_obj_from_handle() makes a
+     * pseudo-region. */
+    const char *c_reported = owns_handle ? vpi_get_str(vpiName, new_hdl) : "";
+    std::string reported = c_reported ? c_reported : "";
+    bool iteration = owns_handle && vhdl_is_label(name) &&
+                     reported.size() > name.size() &&
+                     reported.compare(0, name.size(), name) == 0 &&
+                     reported[name.size()] == '(';
+    if (owns_handle && !iteration &&
+        vhdl_extended_mismatch(reported.c_str(), name,
+                               parent->get_type() == GPI_STRUCTURE)) {
+        LOG_DEBUG("Found an object that is not %s: %s", name.c_str(),
+                  reported.c_str());
+        vpi_free_object(new_hdl);
+        return NULL;
+    }
+#endif
 
     GpiObjHdl *new_obj =
         create_gpi_obj_from_handle(new_hdl, name, fq_name, owns_handle);
@@ -718,8 +788,13 @@ GpiObjHdl *VpiImpl::get_root_handle(const char *name) {
         // prevents finding virtual classes (which Xcelium puts at the top-level
         // scope) when looking for objects with get_root_handle.
         const char *obj_name = vpi_get_str(vpiFullName, root);
-        if ((!name && obj_name[0] != '\\') || (name && !strcmp(name, obj_name)))
-            break;
+#ifdef GHDL
+        // A VHDL toplevel may be named in any case
+        bool same = name && vhdl_names_equal(name, obj_name);
+#else
+        bool same = name && !strcmp(name, obj_name);
+#endif
+        if ((!name && obj_name[0] != '\\') || same) break;
         vpi_free_object(root);
     }
 

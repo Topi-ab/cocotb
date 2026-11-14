@@ -158,7 +158,8 @@ GpiIterator::Status VhpiIterator::next_handle(std::string &name,
             if (obj != NULL && obj_type == GPI_GENARRAY) {
                 bool match = false;
                 if (vhpi_get(vhpiKindP, obj) == vhpiForGenerateK) {
-                    std::string rgn_name = vhpi_get_str(vhpiCaseNameP, obj);
+                    std::string rgn_name =
+                        vhpi_source_name(vhpi_get_str(vhpiCaseNameP, obj));
                     match = VhpiImpl::compare_generate_labels(rgn_name,
                                                               parent_name);
                 }
@@ -247,7 +248,7 @@ GpiIterator::Status VhpiIterator::next_handle(std::string &name,
      */
     if (*one2many == vhpiInternalRegions && obj_type != GPI_GENARRAY &&
         vhpi_get(vhpiKindP, obj) == vhpiForGenerateK) {
-        std::string idx_str = c_name;
+        std::string idx_str = vhpi_source_name(c_name);
         std::size_t found = idx_str.rfind(GEN_IDX_SEP_LHS);
 
         if (found != std::string::npos && found != 0) {
@@ -259,10 +260,13 @@ GpiIterator::Status VhpiIterator::next_handle(std::string &name,
             owns_handle = false;
         } else {
             LOG_WARN("VHPI: Unhandled Generate Loop Format - %s", name.c_str());
-            name = c_name;
+            name = vhpi_source_name(c_name);
         }
+    } else if (obj_type == GPI_STRUCTURE) {
+        name = vhpi_field_name(obj, m_parent->get_handle<vhpiHandleT>(),
+                               vhpiCaseNameP);
     } else {
-        name = c_name;
+        name = vhpi_source_name(c_name);
     }
 
     LOG_DEBUG("VHPI: vhpi_scan found %s (%d) kind:%s name:%s", name.c_str(),
@@ -280,16 +284,6 @@ GpiIterator::Status VhpiIterator::next_handle(std::string &name,
 
         if (found != std::string::npos) {
             fq_name += name.substr(found);
-        } else {
-            LOG_WARN("VHPI: Unhandled Sub-Element Format - %s", name.c_str());
-            fq_name += "." + name;
-        }
-    } else if (obj_type == GPI_STRUCTURE) {
-        std::size_t found = name.rfind(".");
-
-        if (found != std::string::npos) {
-            fq_name += name.substr(found);
-            name = name.substr(found + 1);
         } else {
             LOG_WARN("VHPI: Unhandled Sub-Element Format - %s", name.c_str());
             fq_name += "." + name;

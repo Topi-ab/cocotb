@@ -25,19 +25,23 @@ static vector<std::pair<void (*)(void *), void *>> finalize_cbs;
 
 class GpiHandleStore {
   public:
-    GpiObjHdl *check_and_store(GpiObjHdl *hdl) {
+    GpiObjHdl *check_and_store(GpiObjHdl *hdl, GpiObjHdl *parent) {
         std::map<std::string, GpiObjHdl *>::iterator it;
 
-        const std::string &name = hdl->get_fullname();
+        set_key(hdl, parent);
+        const std::string &name = hdl->m_key;
 
-        LOG_DEBUG("Checking %s exists", name.c_str());
+        std::string shown = name;  // with the key separators visible
+        std::replace(shown.begin(), shown.end(), '\x1f', '/');
+        std::replace(shown.begin(), shown.end(), '\x1e', '#');
+        LOG_DEBUG("Checking %s exists", shown.c_str());
 
         it = handle_map.find(name);
         if (it == handle_map.end()) {
             handle_map[name] = hdl;
             return hdl;
         } else {
-            LOG_DEBUG("Found duplicate %s", name.c_str());
+            LOG_DEBUG("Found duplicate %s", shown.c_str());
 
             delete hdl;
             return it->second;
@@ -56,13 +60,52 @@ class GpiHandleStore {
         handle_map.clear();
     }
 
+    /* A VHDL object is keyed by its parent's key and the name the simulator
+     * reports for the object itself, so every spelling of and every route to
+     * one object give one key, and distinct objects never share one. A
+     * pseudo-region has no name of its own: it is keyed by its label after a
+     * different separator. If it borrows its parent's handle, its children
+     * are keyed as if it was not there.
+     *
+     * This needs the parent to be the object the child is declared in, so it
+     * applies only below a VHDL-keyed object of the same implementation (or
+     * the root). Verilog objects, and objects found through another
+     * implementation than their parent's, keep the full name, as do their
+     * children.
+     */
+    static void set_key(GpiObjHdl *hdl, GpiObjHdl *parent) {
+        bool direct =
+            !parent || (parent->m_impl == hdl->m_impl && parent->m_vhdl_key);
+        std::string leaf = direct ? hdl->m_impl->get_key_name(hdl, parent) : "";
+        if (leaf.empty()) {
+            hdl->m_key = hdl->m_key_prefix = hdl->get_fullname();
+            return;
+        }
+        std::string base = parent ? parent->m_key_prefix : "";
+        hdl->m_vhdl_key = true;
+        hdl->m_key = hdl->m_key_prefix = base + '\x1f' + leaf;
+        bool borrowed =
+            parent && hdl->get_handle<void *>() == parent->get_handle<void *>();
+        if (borrowed || hdl->get_type() == GPI_GENARRAY) {
+            std::string label = hdl->get_name();
+            if (label.find('\\') == std::string::npos) {
+                std::transform(label.begin(), label.end(), label.begin(),
+                               [](unsigned char c) { return std::toupper(c); });
+            }
+            hdl->m_key = base + '\x1e' + label;
+            // a borrowed handle is the enclosing region's: key its children
+            // as if the pseudo-region was not there
+            if (borrowed) hdl->m_key_prefix = base;
+        }
+    }
+
   private:
     std::map<std::string, GpiObjHdl *> handle_map;
 };
 
 static GpiHandleStore unique_handles;
 
-#define CHECK_AND_STORE(_x) unique_handles.check_and_store(_x)
+#define CHECK_AND_STORE(_x, _parent) unique_handles.check_and_store(_x, _parent)
 #define CLEAR_STORE() unique_handles.clear()
 
 static bool gpi_finalizing = false;
@@ -260,7 +303,7 @@ gpi_sim_hdl gpi_get_root_handle(const char *name) {
     }
 
     if (hdl)
-        return CHECK_AND_STORE(hdl);
+        return CHECK_AND_STORE(hdl, NULL);
     else {
         LOG_ERROR("No root handle found");
         return hdl;
@@ -276,7 +319,7 @@ static GpiObjHdl *gpi_get_child_by_name(GpiObjHdl *parent,
     if (!skip_impl || (skip_impl != parent->m_impl)) {
         auto hdl = parent->m_impl->get_child_by_name(name, parent);
         if (hdl) {
-            return CHECK_AND_STORE(hdl);
+            return CHECK_AND_STORE(hdl, parent);
         }
     }
 
@@ -308,7 +351,7 @@ static GpiObjHdl *gpi_get_child_by_name(GpiObjHdl *parent,
         auto hdl = (*iter)->get_child_by_name(name, parent);
         if (hdl) {
             LOG_DEBUG("Found %s via %s", name.c_str(), (*iter)->get_name_c());
-            return CHECK_AND_STORE(hdl);
+            return CHECK_AND_STORE(hdl, parent);
         }
     }
 
@@ -336,7 +379,7 @@ static GpiObjHdl *gpi_get_child_from_handle(GpiObjHdl *parent, void *raw_hdl,
     }
 
     if (hdl)
-        return CHECK_AND_STORE(hdl);
+        return CHECK_AND_STORE(hdl, parent);
     else {
         LOG_WARN(
             "Failed to convert a raw handle to valid object via any registered "
@@ -349,6 +392,31 @@ gpi_sim_hdl gpi_get_handle_by_name(gpi_sim_hdl base, const char *name,
                                    gpi_discovery discovery_method = GPI_AUTO) {
     std::string s_name = name;
     GpiObjHdl *hdl = NULL;
+
+    /* VHDL: resolve a dotted name one name at a time, so that it reaches the
+     * same object, with the same key, as the step-by-step lookup. A '.' in an
+     * extended identifier does not separate names. */
+    bool extended = false;
+    size_t start = 0;
+    for (size_t i = 0; base && base->m_vhdl_key && i < s_name.size(); ++i) {
+        if (s_name[i] == '\\') {
+            extended = !extended;
+        } else if (s_name[i] == '.' && !extended) {
+            if (i == start) return NULL;  // empty name
+            GpiObjHdl *parent = base;
+            base = gpi_get_handle_by_name(
+                parent, s_name.substr(start, i - start).c_str(),
+                discovery_method);
+            // a GPI_NATIVE result is not stored; the names in between are
+            if (base && discovery_method == GPI_NATIVE) {
+                base = CHECK_AND_STORE(base, parent);
+            }
+            start = i + 1;
+        }
+    }
+    if (!base) return NULL;
+    s_name.erase(0, start);
+    if (s_name.empty()) return NULL;
     if (discovery_method == GPI_AUTO) {
         hdl = gpi_get_child_by_name(base, s_name, NULL);
         if (!hdl) {
@@ -362,11 +430,14 @@ gpi_sim_hdl gpi_get_handle_by_name(gpi_sim_hdl base, const char *name,
          * This can be useful when interfacing with
          * simulators that misbehave during (optional) signal discovery.
          */
-        hdl = base->m_impl->get_child_by_name(name, base);
+        hdl = base->m_impl->get_child_by_name(s_name, base);
         if (!hdl) {
             LOG_DEBUG(
                 "Failed to find a handle named %s via native implementation",
                 name);
+        } else {
+            // Not stored, but its children are keyed under its key.
+            GpiHandleStore::set_key(hdl, base);
         }
     }
     return hdl;
@@ -387,7 +458,7 @@ gpi_sim_hdl gpi_get_handle_by_index(gpi_sim_hdl base, int32_t index) {
     hdl = intf->get_child_by_index(index, base);
 
     if (hdl)
-        return CHECK_AND_STORE(hdl);
+        return CHECK_AND_STORE(hdl, base);
     else {
         LOG_WARN(
             "Failed to find a handle at index %d via any registered "
@@ -436,7 +507,7 @@ gpi_sim_hdl gpi_next(gpi_iterator_hdl iter) {
         switch (ret) {
             case GpiIterator::NATIVE:
                 LOG_DEBUG("Create a native handle");
-                return CHECK_AND_STORE(next);
+                return CHECK_AND_STORE(next, parent);
             case GpiIterator::NATIVE_NO_NAME:
                 LOG_DEBUG("Unable to fully setup handle, skipping");
                 continue;

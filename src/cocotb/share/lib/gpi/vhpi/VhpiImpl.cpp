@@ -298,16 +298,9 @@ bool is_enum_boolean(vhpiHandleT hdl) {
 }
 
 static bool compare_names(const std::string &a, const std::string &b) {
-#ifdef NVC
-    /* NVC does not properly implement the CaseName property and returns
-       Names instead (nickg/nvc#723). */
-    return a.size() == b.size() &&
-           equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
-               return std::toupper(x) == std::toupper(y);
-           });
-#else
-    return a == b;
-#endif
+    /* VHDL rules: a basic identifier may be written in any case (and NVC
+       reports CaseName in upper case, nickg/nvc#723). */
+    return vhdl_names_equal(a, b);
 }
 
 GpiObjHdl *VhpiImpl::create_gpi_obj_from_handle(vhpiHandleT new_hdl,
@@ -452,7 +445,8 @@ GpiObjHdl *VhpiImpl::create_gpi_obj_from_handle(vhpiHandleT new_hdl,
         case vhpiForGenerateK:
         case vhpiBlockStmtK:
         case vhpiCompInstStmtK: {
-            std::string hdl_name = vhpi_get_str(vhpiCaseNameP, new_hdl);
+            std::string hdl_name =
+                vhpi_source_name(vhpi_get_str(vhpiCaseNameP, new_hdl));
 
             if (base_type == vhpiRootInstK && !compare_names(hdl_name, name)) {
                 vhpiHandleT arch = vhpi_handle(vhpiDesignUnit, new_hdl);
@@ -461,14 +455,18 @@ GpiObjHdl *VhpiImpl::create_gpi_obj_from_handle(vhpiHandleT new_hdl,
                     vhpiHandleT prim = vhpi_handle(vhpiPrimaryUnit, arch);
 
                     if (NULL != prim) {
-                        hdl_name = vhpi_get_str(vhpiCaseNameP, prim);
+                        hdl_name =
+                            vhpi_source_name(vhpi_get_str(vhpiCaseNameP, prim));
                         vhpi_release_handle(prim);
                     }
                     vhpi_release_handle(arch);
                 }
             }
 
-            if (!compare_names(name, hdl_name)) {
+            /* A borrowed handle is the parent's, held by a generate
+             * pseudo-region; it would compare equal to a generate label
+             * that is the parent's name in another case. */
+            if (!owns_handle || !compare_names(name, hdl_name)) {
                 LOG_DEBUG("VHPI: Found pseudo-region %s", fq_name.c_str());
                 gpi_type = GPI_GENARRAY;
             } else {
@@ -546,10 +544,6 @@ static std::string fully_qualified_name(const std::string &name,
     } else {
         fq_name += "." + name;
     }
-#ifdef NVC
-    /* Convert to a canonical form to avoid problems with case insensitivity. */
-    std::transform(fq_name.begin(), fq_name.end(), fq_name.begin(), ::toupper);
-#endif
     return fq_name;
 }
 
@@ -564,7 +558,8 @@ GpiObjHdl *VhpiImpl::get_child_from_handle(void *raw_hdl, GpiObjHdl *parent) {
         return NULL;
     }
 
-    std::string name = c_name;
+    // Called for a parent of another implementation only (gpi_next())
+    std::string name = vhpi_source_name(c_name);
     std::string fq_name = fully_qualified_name(name, parent);
 
     GpiObjHdl *new_obj = create_gpi_obj_from_handle(new_hdl, name, fq_name);
@@ -577,41 +572,210 @@ GpiObjHdl *VhpiImpl::get_child_from_handle(void *raw_hdl, GpiObjHdl *parent) {
     return new_obj;
 }
 
+std::string vhpi_field_name(vhpiHandleT field, vhpiHandleT rec,
+                            vhpiStrPropertyT prop) {
+    const char *c_field = vhpi_get_str(prop, field);
+    if (!c_field) return "";
+    std::string name = c_field;
+    const char *c_rec = rec ? vhpi_get_str(prop, rec) : NULL;
+    std::string prefix = c_rec ? std::string(c_rec) + '.' : "";
+    std::size_t start = 0;
+    if (c_rec && name.size() > prefix.size() &&
+        name.compare(0, prefix.size(), prefix) == 0) {
+        start = prefix.size();
+    } else {
+        /* After the last '.' that is not in an extended identifier. This
+         * reads a backslash in an identifier as written in the source; a
+         * simulator that writes it once (vhpi_single_backslash()) reports the
+         * record's name as the prefix. */
+        bool extended = false;
+        for (std::size_t i = 0; i < name.size(); ++i) {
+            if (name[i] == '\\') {
+                extended = !extended;
+            } else if (name[i] == '.' && !extended) {
+                start = i + 1;
+            }
+        }
+    }
+    return vhpi_source_name(name.substr(start).c_str());
+}
+
+std::string vhpi_array_name(vhpiHandleT hdl, const std::string &gpi_name) {
+    std::string full = vhpi_source_name(vhpi_get_str(vhpiCaseNameP, hdl));
+    // The record whose field the array is, or holds the array
+    vhpiHandleT rec = NULL;
+    vhpiHandleT tmp = hdl;
+    while (tmp != NULL) {
+        vhpiIntT kind = vhpi_get(vhpiKindP, tmp);
+        vhpiHandleT prefix =
+            kind == vhpiIndexedNameK || kind == vhpiSelectedNameK
+                ? vhpi_handle(vhpiPrefix, tmp)
+                : NULL;
+        if (tmp != hdl) vhpi_release_handle(tmp);
+        if (kind == vhpiSelectedNameK) {
+            rec = prefix;
+            break;
+        }
+        tmp = prefix;
+    }
+    if (rec == NULL) return full;
+    std::string name = vhpi_field_name(hdl, rec, vhpiCaseNameP);
+    vhpi_release_handle(rec);
+    // Below a parent of another implementation, a dotted name is not split
+    std::size_t n = name.size();
+    bool field = n <= gpi_name.size() &&
+                 (n == gpi_name.size() || gpi_name[n] == '(') &&
+                 vhdl_names_equal(gpi_name.substr(0, n), name);
+    return field ? name : full;
+}
+
+/* Whether *hdl* is declared directly in *region*: its full name is the full
+ * name of the region and one more name. A lookup by full name can resolve a
+ * path through another region than the parent: NVC matches the names of
+ * extended identifiers along the path ignoring case. Only full names in the
+ * form of the LRM (":top:inst:name") are compared; Riviera-PRO reports some
+ * objects found by full name with the name they were looked up with. */
+static bool declared_in(vhpiHandleT hdl, vhpiHandleT region) {
+    const char *c_child = vhpi_get_str(vhpiFullCaseNameP, hdl);
+    if (!c_child || c_child[0] != ':') return true;
+    std::string child = c_child;
+    const char *c_region = vhpi_get_str(vhpiFullCaseNameP, region);
+    if (!c_region || c_region[0] != ':') return true;
+    std::string prefix = c_region;
+    if (prefix.empty() || prefix.back() != ':') prefix += ':';
+    bool in = child.size() > prefix.size() &&
+              child.compare(0, prefix.size(), prefix) == 0;
+    /* A ':' in an extended identifier separates nothing. This reads a
+     * backslash in an identifier as written in the source; NVC, which writes
+     * it once (vhpi_single_backslash()), finds no name with a ':' in an
+     * extended identifier. */
+    bool extended = false;
+    for (size_t i = prefix.size(); in && i < child.size(); ++i) {
+        if (child[i] == '\\') {
+            extended = !extended;
+        } else if (child[i] == ':' && !extended) {
+            in = false;
+        }
+    }
+    if (!in) {
+        LOG_DEBUG("VHPI: %s is not declared in %s", child.c_str(),
+                  prefix.c_str());
+    }
+    return in;
+}
+
+/* Whether *hdl* is a selected or an indexed name: a part of another object,
+ * not a declaration. */
+static bool is_element(vhpiHandleT hdl) {
+    vhpiIntT kind = vhpi_get(vhpiKindP, hdl);
+    return kind == vhpiSelectedNameK || kind == vhpiIndexedNameK;
+}
+
+/* Whether *hdl* is a field of the record *rec*: its full name is the full
+ * name of the record, '.' and more. Only LRM-form full names are compared, as
+ * in declared_in(). */
+static bool selected_from(vhpiHandleT hdl, vhpiHandleT rec) {
+    const char *c_child = vhpi_get_str(vhpiFullCaseNameP, hdl);
+    if (!c_child || c_child[0] != ':') return true;
+    std::string child = c_child;
+    const char *c_rec = vhpi_get_str(vhpiFullCaseNameP, rec);
+    if (!c_rec || c_rec[0] != ':') return true;
+    std::string prefix = std::string(c_rec) + '.';
+    bool in = child.size() > prefix.size() &&
+              child.compare(0, prefix.size(), prefix) == 0;
+    if (!in) {
+        LOG_DEBUG("VHPI: %s is not a field of %s", child.c_str(), c_rec);
+    }
+    return in;
+}
+
 GpiObjHdl *VhpiImpl::get_child_by_name(const std::string &name,
                                        GpiObjHdl *parent) {
     vhpiHandleT vhpi_hdl = parent->get_handle<vhpiHandleT>();
 
     vhpiHandleT new_hdl;
     bool owns_handle = true;
+    // A generate iteration, not the generate itself
+    bool indexed = vhpi_is_iteration_name(name, parent->is_this_impl(this));
     std::string fq_name = fully_qualified_name(name, parent);
 
-    std::vector<char> writable(fq_name.begin(), fq_name.end());
+    /* Names are looked up in the simulator's form (vhpi_lookup_name()). A
+     * name not in source form (\p\q\) is no name of the object found for it,
+     * which the exact check below rejects. */
+    std::string lookup_name = vhpi_lookup_name(fq_name);
+    std::vector<char> writable(lookup_name.begin(), lookup_name.end());
     writable.push_back('\0');
 
-    new_hdl = vhpi_handle_by_name(&writable[0], NULL);
+    /* A generate pseudo-region holds its parent's handle. Its iterations are
+     * reached by indexing it. */
+    if (parent->get_type() == GPI_GENARRAY && parent->is_this_impl(this)) {
+        LOG_DEBUG("VHPI: %s is not looked up in %s", name.c_str(),
+                  parent->get_fullname().c_str());
+        return NULL;
+    }
 
-    if (new_hdl == NULL && parent->get_type() == GPI_STRUCTURE) {
-        /* vhpi_handle_by_name() doesn't always work for records, specifically
-         * records in generics */
-        vhpiHandleT iter = vhpi_iterator(vhpiSelectedNames, vhpi_hdl);
-        if (iter != NULL) {
-            while ((new_hdl = vhpi_scan(iter)) != NULL) {
-                std::string selected_name =
-                    vhpi_get_str(vhpiCaseNameP, new_hdl);
-                std::size_t found = selected_name.find_last_of(".");
-
-                if (found != std::string::npos) {
-                    selected_name = selected_name.substr(found + 1);
-                }
-
-                if (compare_names(selected_name, name)) {
-                    vhpi_release_handle(iter);
-                    break;
-                }
-                vhpi_release_handle(new_hdl);
+    /* Look a child of a region up relative to the region, as the name alone
+     * cannot tell regions apart whose names differ only in case on NVC. A
+     * field of a record is taken from the fields of the record: NVC writes a
+     * backslash in an extended identifier once also in full names, so the
+     * full name of a field can be that of a field of another record
+     * (\x\\.\\in\.\f\ and \x\.\in\.\f\). A dotted name is passed here whole
+     * only for a parent that is not keyed by VHDL names (one below an object
+     * of another implementation, see gpi_get_handle_by_name()), and is looked
+     * up whole. One through a region (blk.sig, a ':' in its full name after
+     * the parent's) is then not declared in the parent if the simulator
+     * reports full names in the form of the LRM, and is not found: it is
+     * reached one name at a time. */
+    bool dotted = vhdl_is_dotted(name);
+    bool region =
+        parent->get_type() == GPI_MODULE && parent->is_this_impl(this);
+    bool record =
+        parent->get_type() == GPI_STRUCTURE && parent->is_this_impl(this);
+    vhpiHandleT fields =
+        record && !dotted ? vhpi_iterator(vhpiSelectedNames, vhpi_hdl) : NULL;
+    bool by_fields = fields != NULL;
+    new_hdl = NULL;
+    if (by_fields) {
+        while ((new_hdl = vhpi_scan(fields)) != NULL) {
+            if (compare_names(vhpi_field_name(new_hdl, vhpi_hdl, vhpiCaseNameP),
+                              name)) {
+                vhpi_release_handle(fields);
+                break;
             }
+            vhpi_release_handle(new_hdl);
         }
-    } else if (new_hdl == NULL) {
+    } else {
+        /* Also for a record whose fields the simulator cannot iterate. The
+         * field is then looked up by its full name, which NVC writes the same
+         * for two fields (\x\\.\\in\ of a record, and \in\ of its field
+         * \x\), so selected_from() and the exact check below accept either
+         * one. NVC 1.23 iterates the fields of every record. */
+        std::string lookup_leaf = vhpi_lookup_name(name);
+        std::vector<char> leaf(lookup_leaf.begin(), lookup_leaf.end());
+        leaf.push_back('\0');
+        new_hdl = region ? vhpi_handle_by_name(&leaf[0], vhpi_hdl) : NULL;
+        if (new_hdl == NULL) {
+            new_hdl = vhpi_handle_by_name(&writable[0], NULL);
+        }
+    }
+    /* A child of a region is declared in it, and is not a part of another
+     * object: NVC resolves \r\.\f\, its form of the name \r\\.\\f\, to the
+     * field \f\ of the record \r\. */
+    if (new_hdl != NULL && region &&
+        (!declared_in(new_hdl, vhpi_hdl) || (!dotted && is_element(new_hdl)))) {
+        LOG_DEBUG("VHPI: Found an object that is not in %s",
+                  parent->get_fullname().c_str());
+        vhpi_release_handle(new_hdl);
+        new_hdl = NULL;
+    }
+    if (new_hdl != NULL && record && !by_fields &&
+        !selected_from(new_hdl, vhpi_hdl)) {
+        vhpi_release_handle(new_hdl);
+        new_hdl = NULL;
+    }
+
+    if (new_hdl == NULL && !record && vhdl_is_label(name) &&
+        parent->is_this_impl(this)) {
         /* If not found, check to see if the name of a generate loop */
         vhpiHandleT iter = vhpi_iterator(vhpiInternalRegions, vhpi_hdl);
 
@@ -620,7 +784,8 @@ GpiObjHdl *VhpiImpl::get_child_by_name(const std::string &name,
             for (rgn = vhpi_scan(iter); rgn != NULL; rgn = vhpi_scan(iter)) {
                 bool found = false;
                 if (vhpi_get(vhpiKindP, rgn) == vhpiForGenerateK) {
-                    std::string rgn_name = vhpi_get_str(vhpiCaseNameP, rgn);
+                    std::string rgn_name =
+                        vhpi_source_name(vhpi_get_str(vhpiCaseNameP, rgn));
                     found = compare_generate_labels(rgn_name, name);
                 }
                 vhpi_release_handle(rgn);
@@ -650,13 +815,60 @@ GpiObjHdl *VhpiImpl::get_child_by_name(const std::string &name,
      *
      * Only a handle we found ourselves can be the first iteration. The
      * borrowed parent handle may itself be a for-generate iteration (nested
-     * generates) and must never be released here.
+     * generates) and must never be released here. Only a parent of this
+     * implementation has a handle to borrow, and an extended label must be
+     * the label of the generate, or of the iteration, found.
      */
-    if (owns_handle && vhpi_get(vhpiKindP, new_hdl) == vhpiForGenerateK) {
-        vhpi_release_handle(new_hdl);
+    if (owns_handle && vhpi_get(vhpiKindP, new_hdl) == vhpiForGenerateK &&
+        !indexed) {
+        std::string label = vhpi_source_name(vhpi_get_str(vhpiNameP, new_hdl));
+#ifdef ALDEC
+        /* Riviera-PRO gives only iterations, \Gen__0\ for an extended label:
+         * one found by its own extended name is that iteration. Below a
+         * parent of this implementation a basic gen__0 is an indexed name
+         * (vhpi_is_iteration_name()); below another one it is kept here. */
+        bool iteration = (name[0] == '\\' || !parent->is_this_impl(this)) &&
+                         compare_names(label, name);
+#else
+        bool iteration = false;
+#endif
+        if (!iteration) {
+            bool other = name[0] == '\\' && !compare_names(label, name) &&
+                         !compare_generate_labels(label, name);
+            vhpi_release_handle(new_hdl);
+            if (other || !parent->is_this_impl(this)) {
+                LOG_DEBUG("VHPI: Found a generate that is not %s here",
+                          name.c_str());
+                return NULL;
+            }
 
-        new_hdl = vhpi_hdl;
-        owns_handle = false;
+            new_hdl = vhpi_hdl;
+            owns_handle = false;
+        }
+    }
+
+    /* An indexed name is an iteration of a generate. An element of an array
+     * is reached by indexing the array, which keys it under the array. */
+    if (owns_handle && indexed &&
+        vhpi_get(vhpiKindP, new_hdl) != vhpiForGenerateK) {
+        LOG_DEBUG("VHPI: %s is not a generate iteration", name.c_str());
+        vhpi_release_handle(new_hdl);
+        return NULL;
+    }
+
+    /* An extended identifier must be reported exactly as requested. */
+    if (owns_handle) {
+        std::string reported =
+            parent->get_type() == GPI_STRUCTURE
+                ? vhpi_field_name(new_hdl,
+                                  parent->is_this_impl(this) ? vhpi_hdl : NULL,
+                                  vhpiNameP)
+                : vhpi_source_name(vhpi_get_str(vhpiNameP, new_hdl));
+        if (vhdl_extended_mismatch(reported.c_str(), name, false)) {
+            LOG_DEBUG("VHPI: Found an object that is not %s", name.c_str());
+            vhpi_release_handle(new_hdl);
+            return NULL;
+        }
     }
 
     GpiObjHdl *new_obj =
@@ -693,10 +905,29 @@ GpiObjHdl *VhpiImpl::get_child_by_index(int32_t index, GpiObjHdl *parent) {
         name += (GEN_IDX_SEP_LHS + idx_str + GEN_IDX_SEP_RHS);
         fq_name += (GEN_IDX_SEP_LHS + idx_str + GEN_IDX_SEP_RHS);
 
-        std::vector<char> writable(fq_name.begin(), fq_name.end());
+        std::string lookup_name = vhpi_lookup_name(fq_name);
+        std::vector<char> writable(lookup_name.begin(), lookup_name.end());
         writable.push_back('\0');
 
-        new_hdl = vhpi_handle_by_name(&writable[0], NULL);
+        /* As in get_child_by_name(): relative to the region the pseudo-region
+         * borrows, which must contain the iteration found, and an extended
+         * label must be reported exactly. */
+        std::string lookup_leaf = vhpi_lookup_name(name);
+        std::vector<char> leaf(lookup_leaf.begin(), lookup_leaf.end());
+        leaf.push_back('\0');
+        new_hdl = vhpi_handle_by_name(&leaf[0], vhpi_hdl);
+        if (new_hdl == NULL) {
+            new_hdl = vhpi_handle_by_name(&writable[0], NULL);
+        }
+        if (new_hdl != NULL &&
+            (!declared_in(new_hdl, vhpi_hdl) ||
+             vhdl_extended_mismatch(
+                 vhpi_source_name(vhpi_get_str(vhpiNameP, new_hdl)).c_str(),
+                 name, false))) {
+            LOG_DEBUG("VHPI: Found an object that is not %s", name.c_str());
+            vhpi_release_handle(new_hdl);
+            new_hdl = NULL;
+        }
     } else if (obj_type == GPI_LOGIC || obj_type == GPI_LOGIC_ARRAY ||
                obj_type == GPI_ARRAY || obj_type == GPI_FIXED_STRING) {
         LOG_DEBUG("VHPI: Get child at index %d of parent %s (%s)", index,
@@ -733,7 +964,8 @@ GpiObjHdl *VhpiImpl::get_child_by_index(int32_t index, GpiObjHdl *parent) {
         /* Need to translate the index into a zero-based flattened array index
          */
         if (num_dim > 1) {
-            std::string hdl_name = vhpi_get_str(vhpiCaseNameP, vhpi_hdl);
+            std::string hdl_name =
+                vhpi_array_name(vhpi_hdl, parent->get_name());
             std::vector<int> indices;
 
             /* Need to determine how many indices have been received.  A valid
@@ -953,7 +1185,7 @@ GpiObjHdl *VhpiImpl::get_root_handle(const char *name) {
     // For an object of class rootInst, the values of the Name and CaseName
     // properties are the simple name of the entity declaration whose
     // instantiation is represented by the object.
-    std::string root_name = vhpi_get_str(vhpiCaseNameP, root);
+    std::string root_name = vhpi_source_name(vhpi_get_str(vhpiCaseNameP, root));
     LOG_DEBUG("VHPI: We have found root='%s'", root_name.c_str());
 
     if (name && !compare_names(name, root_name)) {
@@ -988,7 +1220,7 @@ GpiObjHdl *VhpiImpl::get_root_handle(const char *name) {
     if (arch) vhpi_release_handle(arch);
 
     if (entity) {
-        root_name = vhpi_get_str(vhpiCaseNameP, entity);
+        root_name = vhpi_source_name(vhpi_get_str(vhpiCaseNameP, entity));
         vhpi_release_handle(entity);
 
         // If this matches the name then it is what we want,
@@ -1021,14 +1253,14 @@ GpiObjHdl *VhpiImpl::get_root_handle(const char *name) {
     if (name[0] != ':') {
         search_name = ":";
     }
-    search_name += name;
+    search_name += vhpi_lookup_name(name);
 
     vhpiHandleT dut = vhpi_handle_by_name(search_name.c_str(), NULL);
     if (!dut) {
         LOG_DEBUG("VHPI: Unable to get root handle by name");
         check_vhpi_error();
     } else {
-        root_name = vhpi_get_str(vhpiCaseNameP, dut);
+        root_name = vhpi_source_name(vhpi_get_str(vhpiCaseNameP, dut));
         vhpiIntT dut_kind = vhpi_get(vhpiKindP, dut);
         std::string dut_kind_str = vhpi_get_str(vhpiKindStrP, dut);
 
@@ -1171,10 +1403,9 @@ void VhpiImpl::sim_end() {
 
 bool VhpiImpl::compare_generate_labels(const std::string &a,
                                        const std::string &b) {
-    /* Compare two generate labels for equality ignoring any suffixed index. */
-    std::size_t a_idx = a.rfind(GEN_IDX_SEP_LHS);
-    std::size_t b_idx = b.rfind(GEN_IDX_SEP_LHS);
-    return compare_names(a.substr(0, a_idx), b.substr(0, b_idx));
+    /* Whether the region name *a* is an iteration of the generate *b*: its
+     * label, without the index, is *b*. */
+    return compare_names(a.substr(0, a.rfind(GEN_IDX_SEP_LHS)), b);
 }
 
 // Loaded by GPI via GPI_IMPL.

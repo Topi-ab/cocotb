@@ -359,6 +359,12 @@ class VpiImpl : public GpiImplInterface {
 
     /* Hierarchy related */
     GpiObjHdl *get_root_handle(const char *name) override;
+#ifdef GHDL
+    std::string get_key_name(GpiObjHdl *hdl, GpiObjHdl *) override {
+        const char *name = vpi_get_str(vpiName, hdl->get_handle<vpiHandle>());
+        return name ? name : hdl->get_name();
+    }
+#endif
     GpiIterator *iterate_handle(GpiObjHdl *obj_hdl,
                                 gpi_iterator_sel type) override;
     GpiObjHdl *next_handle(GpiIterator *iter);

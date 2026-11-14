@@ -151,6 +151,22 @@ async def recursive_discover(dut):
     _discover(dut)
 
 
+@cocotb.test()
+async def name_lookup_and_iteration_agree(dut):
+    """Looking up a child by name and finding it by iteration give the same handle."""
+    names = ["stream_in_data"]
+    if LANGUAGE == "vhdl":
+        names.append("isample_module1")  # component instance
+
+    iterated = {
+        thing.get_name_string().lower(): thing
+        for thing in dut._handle.iterate(cocotb.simulator.OBJECTS)
+    }
+    for name in names:
+        assert name in iterated
+        assert dut._handle.get_handle_by_name(name) == iterated[name], name
+
+
 class ScopeMissingError(Exception):
     pass
 
@@ -481,11 +497,7 @@ async def type_check_verilog(dut):
             assert handle._type == expected
 
 
-# GHDL cannot find signal in "block" statement, may be related to (gh-2594)
-@cocotb.test(
-    skip=LANGUAGE in ["verilog"],
-    expect_error=AttributeError if SIM_NAME.startswith("ghdl") else (),
-)
+@cocotb.test(skip=LANGUAGE in ["verilog"])
 async def access_block_vhdl(dut):
     """Access a VHDL block statement"""
 
@@ -502,6 +514,10 @@ async def discover_all_in_component_vhdl(dut):
         and os.getenv("VHDL_GPI_INTERFACE", "fli") == "vhpi"
     )
 
+    # Distinct objects: an object looked up in another spelling before
+    # (SAMPLE_BLOCK by access_block_vhdl) is listed once per spelling.
+    seen = set()
+
     def _discover(obj):
         if questa_vhpi and isinstance(obj, FixedStringObject):
             # Iterating over the elements of a string with Questa's VHPI causes a stacktrace
@@ -510,6 +526,9 @@ async def discover_all_in_component_vhdl(dut):
             return 0
         count = 0
         for thing in obj:
+            if id(thing) in seen:
+                continue
+            seen.add(id(thing))
             count += 1
             cocotb.log.info("Found %s (%s)", thing._path, type(thing))
             count += _discover(thing)
@@ -529,12 +548,7 @@ async def discover_all_in_component_vhdl(dut):
     #   1   stream_out_data_valid
     #   1   SAMPLE_BLOCK
     #   1   SAMPLE_BLOCK.clk_inv
-    if sim.startswith("ghdl"):
-        # finds SAMPLE_BLOCK twice
-        assert total_count == 10
-    elif sim.startswith("nvc") and NvcVersion(cocotb.SIM_VERSION) < NvcVersion(
-        "1.16.0"
-    ):
+    if sim.startswith("nvc") and NvcVersion(cocotb.SIM_VERSION) < NvcVersion("1.16.0"):
         # old versions of NVC find clk_inv twice
         assert total_count == 10
     else:

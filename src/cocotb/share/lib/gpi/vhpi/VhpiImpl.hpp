@@ -275,6 +275,96 @@ class VhpiIterator : public GpiIterator {
     std::vector<vhpiOneToManyT>::iterator one2many;
 };
 
+/** Whether the simulator writes a backslash inside an extended identifier
+ * once, both in the names it reports and in the names it looks up, where the
+ * source doubles it. NVC does, up to at least 1.23. Once a release writes it
+ * as in the source, exclude that release here by its version
+ * (get_simulator_version()). The names of objects, record fields and the
+ * toplevel all depend on this.
+ */
+inline bool vhpi_single_backslash() {
+#ifdef NVC
+    return true;
+#else
+    return false;
+#endif
+}
+
+/** A name of one VHDL identifier the simulator reports, as written in the VHDL
+ * source. Written once, the name of one object can be the source name of
+ * another (\p\\q\ for \p\\\\q\), see vhpi_single_backslash().
+ */
+inline std::string vhpi_source_name(const char *reported) {
+    std::string name = reported ? reported : "";
+    std::size_t end = name.rfind('\\');
+    if (vhpi_single_backslash() && !name.empty() && name[0] == '\\' &&
+        end > 0) {
+        std::string source = "\\";
+        for (std::size_t i = 1; i < end; ++i) {
+            source += name[i];
+            if (name[i] == '\\') source += '\\';
+        }
+        name = source + name.substr(end);
+    }
+    return name;
+}
+
+/** The inverse of vhpi_source_name(), for a name or path in source form that
+ * is passed to vhpi_handle_by_name().
+ */
+inline std::string vhpi_lookup_name(const std::string &source) {
+    if (!vhpi_single_backslash()) return source;
+    std::string name;
+    bool extended = false;
+    for (std::size_t i = 0; i < source.size(); ++i) {
+        name += source[i];
+        if (source[i] != '\\') continue;
+        if (!extended) {
+            extended = true;
+        } else if (i + 1 < source.size() && source[i + 1] == '\\') {
+            ++i;  // a backslash in the identifier, written once
+        } else {
+            extended = false;
+        }
+    }
+    return name;
+}
+
+/** Whether *name* names a generate iteration: label(i), or label__i with
+ * Aldec (a basic VHDL identifier has no "__" in it) if the name is *vhdl*.
+ */
+inline bool vhpi_is_iteration_name(const std::string &name, bool vhdl) {
+    if (!name.empty() && name.back() == ')') return true;
+#ifdef ALDEC
+    if (!vhdl) return false;
+    std::size_t sep = name.rfind("__");
+    if (sep == std::string::npos || sep == 0 || name[0] == '\\') return false;
+    std::size_t i = sep + 2;
+    if (i < name.size() && name[i] == '-') ++i;
+    if (i == name.size()) return false;
+    for (; i < name.size(); ++i) {
+        if (name[i] < '0' || name[i] > '9') return false;
+    }
+    return true;
+#else
+    (void)vhdl;
+    return false;
+#endif
+}
+
+/** The name of the record field *field*, as property *prop* reports it but
+ * without the name of the record *rec* (r.\f\ gives \f\), in source form.
+ */
+std::string vhpi_field_name(vhpiHandleT field, vhpiHandleT rec,
+                            vhpiStrPropertyT prop);
+
+/** The name of the array *hdl* as the GPI names it, in source form: in a
+ * record from the field on (r.\a\(1) gives \a\(1)), if the GPI name
+ * *gpi_name* of a handle of it starts that way. The indices of a
+ * multi-dimensional array that a pseudo-handle holds follow this name.
+ */
+std::string vhpi_array_name(vhpiHandleT hdl, const std::string &gpi_name);
+
 class VhpiImpl : public GpiImplInterface {
   public:
     VhpiImpl(const std::string &name) : GpiImplInterface(name) {}
@@ -289,6 +379,11 @@ class VhpiImpl : public GpiImplInterface {
 
     /* Hierarchy related */
     GpiObjHdl *get_root_handle(const char *name) override;
+    std::string get_key_name(GpiObjHdl *hdl, GpiObjHdl *) override {
+        const char *name =
+            vhpi_get_str(vhpiNameP, hdl->get_handle<vhpiHandleT>());
+        return name ? name : hdl->get_name();
+    }
     GpiIterator *iterate_handle(GpiObjHdl *obj_hdl,
                                 gpi_iterator_sel type) override;
 

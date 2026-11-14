@@ -295,6 +295,86 @@ All named objects, including those with the aforementioned limitations, can be a
     dut["_some_signal"]  # begins with underscore
     dut["\\!WOOOOW!\\"]  # escaped identifier (Verilog), extended identifier (VHDL)
 
+See :ref:`writing_tbs_name_case` for the case of names.
+
+
+.. _writing_tbs_name_case:
+
+Case of names
+=============
+
+Names follow the case rules of the HDL.
+VHDL basic identifiers are case insensitive (for ASCII letters),
+so every spelling of a name gives the same object.
+VHDL extended identifiers and all Verilog names are case sensitive
+and are only found in exactly their case.
+An extended identifier is written as in the source, with a backslash in it written twice
+(``dut["\\a\\\\b\\"]`` for ``\a\\b\``).
+
+.. code-block:: python
+
+    # VHDL: signal data_in : std_logic_vector(7 downto 0);
+    value = dut.data_in.value.to_unsigned()
+    dut.Data_In.value = (value + 1) % 256  # the same signal
+
+A VHDL name gives exactly the object it names, or raises :exc:`KeyError`; never another object.
+The object is the same whether it is looked up by name, in any spelling, or found by iterating its parent.
+It keeps the name (``_name`` and ``_path``) in the spelling it was first accessed with;
+an object first found by iteration has the name the simulator reports
+(as written in the source, or in lower case for a basic identifier with GHDL).
+A name with a dot in it, such as ``dut["blk.\\Sig\\"]``, is looked up one name at a time,
+as ``dut.blk["\\Sig\\"]``.
+Iterating a parent lists an object once for each spelling it has been looked up with.
+An element of an array is reached by indexing the array (``dut.data_in[0]``), not by a name such as ``"data_in(0)"``.
+The iterations of a generate are reached by indexing it (``dut.gen[0]``)
+or by name in the region the generate is in (``dut["gen(0)"]``,
+``dut["gen__0"]`` with Riviera-PRO; GHDL does not find them by name);
+no name is looked up below the generate itself (``dut["gen.sig"]`` raises :exc:`KeyError`).
+
+.. note::
+
+    Some simulators do not follow these rules when they look up a name.
+    cocotb then raises :exc:`KeyError` instead of returning another object.
+    Iterating the parent finds these objects.
+    After that they are found by the name the simulator reports
+    (for an extended identifier its source name), one name at a time, but not with a dotted name through them.
+
+    * NVC matches extended identifiers regardless of case,
+      so of two extended identifiers in one region that differ only in case
+      (``\Foo\`` and ``\FOO\``) only the first one declared is found by name.
+    * NVC writes a backslash in an extended identifier once (``\a\b\`` for ``\a\\b\``).
+      cocotb converts the names, so they are written as in the source with NVC too.
+      A name written NVC's way raises :exc:`KeyError`,
+      and as :envvar:`COCOTB_TOPLEVEL` it is not found.
+      An object whose name NVC writes as that of a record field (``\r\\.\\f\``, NVC's ``\r\.\f\``)
+      also raises :exc:`KeyError` until its parent is iterated.
+      NVC does not find objects with a ``:`` or a ``.`` in their extended identifier by name
+      (a record field with a ``.`` in its name is found),
+      nor the iterations of a generate with a ``:`` or a ``.`` in its label.
+    * GHDL looks up a name in lower case,
+      so an extended identifier with an upper case letter in it, and the objects in it, are not found by name.
+      After iteration, the objects in it are found by the name GHDL reports.
+    * GHDL cannot access the iterations of a generate,
+      so it looks a name below a generate up in the iteration it lists first (``dut["gen.sig"]`` is ``sig`` of ``gen(0)``).
+
+    In a mixed-language design, objects below an object of the other language are identified by their full name
+    as it was looked up, so another spelling can give a separate handle.
+    There, a dotted name through a region (``inst["blk.sig"]``) or one that starts with an extended identifier
+    (``inst["\\B\\.sig"]``) can raise :exc:`KeyError`;
+    look it up one name at a time (``inst.blk.sig``).
+    An object looked up with ``GPIDiscovery.NATIVE`` in a spelling that has not been used before
+    is a separate handle of that object; the objects in it are shared.
+    Looking that name up again in the same parent, also with ``GPIDiscovery.AUTO``, gives that handle,
+    until iterating the parent replaces it if the name is spelled as the simulator reports it
+    (a dotted name is not replaced).
+
+.. versionchanged:: 2.2
+
+    VHDL names follow these rules with VHPI, FLI and GHDL.
+    Before, a spelling that differs from the source could give a separate handle,
+    a handle of the wrong type or no object,
+    and NVC and GHDL could give another object for an extended identifier.
+
 
 .. _writing_tbs_accessing_verilog_packages:
 

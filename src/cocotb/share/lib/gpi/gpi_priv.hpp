@@ -123,6 +123,13 @@ class GPI_EXPORT GpiObjHdl : public GpiHdl {
     bool owns_handle() const { return m_owns_handle; }
     void set_owns_handle(bool owns) { m_owns_handle = owns; }
 
+    /** Key of this object in the handle store, and the key its children are
+     * keyed under. Set by the store; see GpiHandleStore::set_key. */
+    std::string m_key;
+    std::string m_key_prefix;
+    /** Whether the key is made of VHDL names (not the full name). */
+    bool m_vhdl_key = false;
+
   protected:
     int m_num_elems = 0;
     bool m_is_resolved_reference = false;
@@ -270,6 +277,10 @@ class GPI_EXPORT GpiImplInterface {
     virtual GpiIterator *iterate_handle(GpiObjHdl *obj_hdl,
                                         gpi_iterator_sel type) = 0;
 
+    /** VHDL: the name the simulator reports for *hdl* itself, relative to
+     * *parent*, which the handle store keys it by. Empty: key by full name. */
+    virtual std::string get_key_name(GpiObjHdl *, GpiObjHdl *) { return ""; }
+
     /* Callback related, these may (will) return the same handle */
     virtual GpiCbHdl *register_timed_callback(uint64_t time,
                                               int (*gpi_function)(void *),
@@ -288,6 +299,66 @@ class GPI_EXPORT GpiImplInterface {
   private:
     std::string m_name;
 };
+
+/** Whether *a* and *b* are the same VHDL identifier: basic identifiers ignore
+ * the case of ASCII letters, extended identifiers (\Foo\) are compared exactly.
+ */
+inline bool vhdl_names_equal(const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) return false;
+    if ((!a.empty() && a[0] == '\\') || (!b.empty() && b[0] == '\\')) {
+        return a == b;
+    }
+    for (size_t i = 0; i < a.size(); ++i) {
+        char x = a[i], y = b[i];
+        if (x >= 'a' && x <= 'z') x = static_cast<char>(x - 'a' + 'A');
+        if (y >= 'a' && y <= 'z') y = static_cast<char>(y - 'a' + 'A');
+        if (x != y) return false;
+    }
+    return true;
+}
+
+/** Whether *name* is a VHDL label alone, with no '.' or '(' outside an
+ * extended identifier (a generate, not an iteration or a name in it). */
+inline bool vhdl_is_label(const std::string &name) {
+    bool extended = false;
+    for (char c : name) {
+        if (c == '\\') {
+            extended = !extended;
+        } else if (!extended && (c == '.' || c == '(')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Whether *name* has a '.' outside an extended identifier (a dotted VHDL
+ * name), as gpi_get_handle_by_name() splits it. */
+inline bool vhdl_is_dotted(const std::string &name) {
+    bool extended = false;
+    for (char c : name) {
+        if (c == '\\') {
+            extended = !extended;
+        } else if (!extended && c == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/** Whether the simulator returned an object for an extended identifier
+ * *requested* whose reported name *reported* is not that identifier. Some
+ * simulators match extended identifiers ignoring case, which the LRM forbids.
+ * A record *field* is reported with its prefix: r.\f\ for \f\.
+ */
+inline bool vhdl_extended_mismatch(const char *reported,
+                                   const std::string &requested, bool field) {
+    if (requested.empty() || requested[0] != '\\') return false;
+    std::string r = reported ? reported : "";
+    size_t n = requested.size();
+    if (!field || r.size() <= n) return r != requested;
+    return r.compare(r.size() - n, n, requested) != 0 ||
+           r[r.size() - n - 1] != '.';
+}
 
 /* Called from implementation layers back up the stack */
 GPI_EXPORT int gpi_register_impl(GpiImplInterface *func_tbl);

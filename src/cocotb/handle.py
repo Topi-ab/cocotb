@@ -576,7 +576,11 @@ class HierarchyArrayObject(
         # FLI and VHPI:       _name(X) where X is the index
         # VHPI(ALDEC):        _name__X where X is the index
         # VPI:                _name[X] where X is the index
-        result = re.match(rf"{re.escape(self._name)}__(?P<index>\d+)$", name)
+        # A VHDL label may be looked up in another case than the simulator
+        # reports it, as for the other VHDL form.
+        result = re.match(
+            rf"{re.escape(self._name)}__(?P<index>\d+)$", name, re.IGNORECASE
+        )
         if not result:
             result = re.match(
                 rf"{re.escape(self._name)}\((?P<index>\d+)\)$", name, re.IGNORECASE

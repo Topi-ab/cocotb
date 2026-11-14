@@ -5,6 +5,7 @@
 
 #include "./FliImpl.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
@@ -88,7 +89,8 @@ bool FliImpl::isTypeSignal(int type, int full_type) {
 GpiObjHdl *FliImpl::create_gpi_obj_from_handle(void *hdl,
                                                const std::string &name,
                                                const std::string &fq_name,
-                                               int accType, int accFullType) {
+                                               int accType, int accFullType,
+                                               bool pseudo) {
     GpiObjHdl *new_obj = NULL;
 
     LOG_DEBUG(
@@ -105,7 +107,7 @@ GpiObjHdl *FliImpl::create_gpi_obj_from_handle(void *hdl,
          */
         std::string rgn_name =
             mti_GetRegionName(static_cast<mtiRegionIdT>(hdl));
-        if (name != rgn_name) {
+        if (pseudo || !vhdl_names_equal(name, rgn_name)) {
             LOG_DEBUG("Found pseudo-region %s -> %p", fq_name.c_str(), hdl);
             new_obj =
                 new FliObjHdl(this, hdl, GPI_GENARRAY, accType, accFullType);
@@ -217,6 +219,35 @@ GpiObjHdl *FliImpl::create_gpi_obj_from_handle(void *hdl,
     return new_obj;
 }
 
+const char *FliImpl::get_leaf_name(void *hdl, int accType, int accFullType) {
+    if (!isTypeValue(accType)) {
+        return mti_GetRegionName(static_cast<mtiRegionIdT>(hdl));
+    } else if (isTypeSignal(accType, accFullType)) {
+        return mti_GetSignalName(static_cast<mtiSignalIdT>(hdl));
+    }
+    return mti_GetVarName(static_cast<mtiVariableIdT>(hdl));
+}
+
+std::string FliImpl::get_key_name(GpiObjHdl *hdl, GpiObjHdl *parent) {
+    /* FLI has no name of its own for a sub-element: key it by the index or
+       field its full name ends with, ignoring the case of a basic name. */
+    if (parent && parent->get_type() != GPI_MODULE &&
+        parent->get_type() != GPI_GENARRAY) {
+        std::string leaf =
+            hdl->get_fullname().substr(parent->get_fullname().size());
+        if (leaf.find('\\') == std::string::npos) {
+            std::transform(leaf.begin(), leaf.end(), leaf.begin(),
+                           [](unsigned char c) { return std::toupper(c); });
+        }
+        return leaf;
+    }
+    FliObj *fli_obj = dynamic_cast<FliObj *>(hdl);
+    const char *name =
+        get_leaf_name(hdl->get_handle<void *>(), fli_obj->get_acc_type(),
+                      fli_obj->get_acc_full_type());
+    return name ? name : hdl->get_name();
+}
+
 GpiObjHdl *FliImpl::get_child_from_handle(void *raw_hdl, GpiObjHdl *) {
     LOG_DEBUG("Trying to convert a raw handle to an FLI Handle.");
 
@@ -251,6 +282,8 @@ GpiObjHdl *FliImpl::get_child_by_name(const std::string &name,
 
     std::string fq_name = parent->get_fullname();
     gpi_objtype obj_type = parent->get_type();
+    // A generate iteration, not the generate itself
+    bool indexed = !name.empty() && name.back() == ')';
 
     if (fq_name == "/") {
         fq_name += name;
@@ -269,6 +302,11 @@ GpiObjHdl *FliImpl::get_child_by_name(const std::string &name,
         search_rgn = false;
         search_var = fli_obj->is_variable();
         search_sig = !search_var;
+    } else if (obj_type == GPI_GENARRAY && parent->is_this_impl(this)) {
+        // A generate pseudo-region: its iterations are reached by indexing it
+        LOG_DEBUG("FLI: %s is not looked up in %s", name.c_str(),
+                  parent->get_name_str());
+        return NULL;
     } else {
         LOG_ERROR(
             "FLI: Parent of type %d must be of type GPI_MODULE or "
@@ -305,7 +343,7 @@ GpiObjHdl *FliImpl::get_child_by_name(const std::string &name,
         LOG_DEBUG("Found a variable %s -> %p", fq_name.c_str(), hdl);
         LOG_DEBUG("        Type: %d", accType);
         LOG_DEBUG("   Full Type: %d", accFullType);
-    } else if (search_rgn) {
+    } else if (search_rgn && vhdl_is_label(name)) {
         mtiRegionIdT rgn;
 
         // Looking for generates should only occur if the parent is from this
@@ -325,7 +363,8 @@ GpiObjHdl *FliImpl::get_child_by_name(const std::string &name,
                     FliObj *fli_obj = dynamic_cast<FliObj *>(parent);
                     return create_gpi_obj_from_handle(
                         parent->get_handle<HANDLE>(), name, fq_name,
-                        fli_obj->get_acc_type(), fli_obj->get_acc_full_type());
+                        fli_obj->get_acc_type(), fli_obj->get_acc_full_type(),
+                        true);
                 }
             }
         }
@@ -344,11 +383,28 @@ GpiObjHdl *FliImpl::get_child_by_name(const std::string &name,
      * If this unique case is hit, we need to create the Pseudo-region, with the
      * handle being equivalent to the parent handle.
      */
-    if (accFullType == accForGenerate) {
+    if (accFullType == accForGenerate && !indexed) {
+        // Only a parent of this implementation has a handle to borrow, and an
+        // extended label must be the label of the generate found
+        const char *c_label = mti_GetRegionName(static_cast<mtiRegionIdT>(hdl));
+        std::string label = c_label ? c_label : "";
+        if (!parent->is_this_impl(this) ||
+            (name[0] == '\\' && !vhdl_names_equal(label, name) &&
+             !compare_generate_labels(label, name))) {
+            LOG_DEBUG("Found a generate that is not %s here", name.c_str());
+            return NULL;
+        }
         FliObj *fli_obj = dynamic_cast<FliObj *>(parent);
         return create_gpi_obj_from_handle(parent->get_handle<HANDLE>(), name,
                                           fq_name, fli_obj->get_acc_type(),
-                                          fli_obj->get_acc_full_type());
+                                          fli_obj->get_acc_full_type(), true);
+    }
+
+    if (obj_type != GPI_STRUCTURE &&
+        vhdl_extended_mismatch(get_leaf_name(hdl, accType, accFullType), name,
+                               false)) {
+        LOG_DEBUG("Found an object that is not %s", name.c_str());
+        return NULL;
     }
 
     return create_gpi_obj_from_handle(hdl, name, fq_name, accType, accFullType);
@@ -556,7 +612,8 @@ GpiObjHdl *FliImpl::get_root_handle(const char *name) {
 
     for (root = mti_GetTopRegion(); root != NULL; root = mti_NextRegion(root)) {
         LOG_DEBUG("Iterating over: %s", mti_GetRegionName(root));
-        if (name == NULL || !strcmp(name, mti_GetRegionName(root))) break;
+        if (name == NULL || vhdl_names_equal(name, mti_GetRegionName(root)))
+            break;
     }
 
     if (!root) {
@@ -702,10 +759,9 @@ GpiIterator *FliImpl::iterate_handle(GpiObjHdl *obj_hdl,
 
 bool FliImpl::compare_generate_labels(const std::string &a,
                                       const std::string &b) {
-    /* Compare two generate labels for equality ignoring any suffixed index. */
-    std::size_t a_idx = a.rfind("(");
-    std::size_t b_idx = b.rfind("(");
-    return a.substr(0, a_idx) == b.substr(0, b_idx);
+    /* Whether the region name *a* is an iteration of the generate *b*: its
+     * label, without the index, is *b*. */
+    return vhdl_names_equal(a.substr(0, a.rfind("(")), b);
 }
 
 decltype(FliIterator::iterate_over) FliIterator::iterate_over = [] {
@@ -967,6 +1023,7 @@ GpiIterator::Status FliIterator::next_handle(std::string &name, GpiObjHdl **hdl,
      * NOTE: Taking advantage of the "caching" to only create one pseudo-region
      * object. Otherwise a list would be required and checked while iterating
      */
+    bool pseudo = false;
     if (*one2many == FliIterator::OTM_REGIONS && obj_type != GPI_GENARRAY &&
         accFullType == accForGenerate) {
         std::string idx_str = c_name;
@@ -979,6 +1036,7 @@ GpiIterator::Status FliIterator::next_handle(std::string &name, GpiObjHdl **hdl,
             obj = m_parent->get_handle<HANDLE>();
             accType = fli_obj->get_acc_type();
             accFullType = fli_obj->get_acc_full_type();
+            pseudo = true;
         } else {
             LOG_WARN("Unhandled Generate Loop Format - %s", name.c_str());
             name = c_name;
@@ -1020,7 +1078,7 @@ GpiIterator::Status FliIterator::next_handle(std::string &name, GpiObjHdl **hdl,
 
     FliImpl *fli_impl = reinterpret_cast<FliImpl *>(m_impl);
     new_obj = fli_impl->create_gpi_obj_from_handle(obj, name, fq_name, accType,
-                                                   accFullType);
+                                                   accFullType, pseudo);
     if (new_obj) {
         *hdl = new_obj;
         return GpiIterator::NATIVE;

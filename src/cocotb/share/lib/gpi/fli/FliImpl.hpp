@@ -443,6 +443,7 @@ class FliImpl : public GpiImplInterface {
     GpiObjHdl *get_child_by_index(int32_t index, GpiObjHdl *parent) override;
     GpiObjHdl *get_child_from_handle(void *raw_hdl, GpiObjHdl *parent) override;
     GpiObjHdl *get_root_handle(const char *name) override;
+    std::string get_key_name(GpiObjHdl *hdl, GpiObjHdl *parent) override;
     GpiIterator *iterate_handle(GpiObjHdl *obj_hdl,
                                 gpi_iterator_sel type) override;
 
@@ -461,9 +462,12 @@ class FliImpl : public GpiImplInterface {
                                                 void *cb_data) override;
 
     /* Method to provide strings from operation types */
+    /* *pseudo*: *hdl* is the parent's handle, borrowed by a generate
+     * pseudo-region */
     GpiObjHdl *create_gpi_obj_from_handle(void *hdl, const std::string &name,
                                           const std::string &fq_name,
-                                          int accType, int accFullType);
+                                          int accType, int accFullType,
+                                          bool pseudo = false);
 
     static bool compare_generate_labels(const std::string &a,
                                         const std::string &b);
@@ -475,6 +479,7 @@ class FliImpl : public GpiImplInterface {
     bool isValueBoolean(mtiTypeIdT type);
     bool isTypeValue(int type);
     bool isTypeSignal(int type, int full_type);
+    const char *get_leaf_name(void *hdl, int accType, int accFullType);
 
   private:
     // Cache simulator info

@@ -165,7 +165,7 @@ int VhpiArrayObjHdl::initialise(const std::string &name,
 
     /* Need to determine which dimension constraint is needed */
     if (num_dim > 1) {
-        std::string hdl_name = vhpi_get_str(vhpiCaseNameP, handle);
+        std::string hdl_name = vhpi_array_name(handle, name);
 
         if (hdl_name.length() < name.length()) {
             std::string pseudo_idx = name.substr(hdl_name.length());
